@@ -203,9 +203,19 @@ class TV:
     def watch(self):
         last = self.power()
         self.log("watcher started; TV is %s", last)
+        down_since = None  # when the TV stopped answering, until that counts as off
         while True:
             time.sleep(1)  # notice power-on quickly; the TV resumes live TV with sound
             now = self.power()
+            # On weak Wi-Fi a TV that's on misses the odd poll. Count it as off
+            # only once it has been unreachable for a while without a break.
+            if now == "off" and last != "off":
+                down_since = down_since or time.monotonic()
+                if time.monotonic() - down_since < CFG.get("offline_grace_seconds", 60):
+                    continue
+            elif down_since and now == last:
+                self.log("TV unreachable for %.0fs; ignoring (Wi-Fi blip)", time.monotonic() - down_since)
+            down_since = None
             if now != last:
                 self.log("power: %s -> %s", last, now)
             if now == "on" and last != "on" and self.auto_open:

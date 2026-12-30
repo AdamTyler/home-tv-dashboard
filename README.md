@@ -101,6 +101,10 @@ request's address, so give each TV a reserved IP). For each new TV:
    it can reach; TVs that are off are skipped).
 4. Pair it once: the first connection shows an **Allow** prompt on that TV.
 
+A TV on weak Wi-Fi can miss a power check while it's on. It only counts as off after it has been
+unreachable for `offline_grace_seconds` in a row (default 60, in `config.json`); a TV that reports
+standby counts as off right away. Shorter dropouts are logged and otherwise ignored.
+
 ## Google Photos slideshow (optional)
 
 The `photos` widget shows random photos from a folder on the Pi. Since March 2025 Google only
