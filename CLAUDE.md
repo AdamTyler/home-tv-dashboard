@@ -87,8 +87,11 @@ small sideloaded Tizen app on the TV displays it.
   after start and each tile's id is cached in localStorage (`tileAppIds`). The TV app announces
   this with `{caps: ["open"]}`; older installs without it keep using the Pi.
 
-- **Power-on launch:** `watcher()` polls `http://TV:8001/api/v2/` every 3 s (`PowerState`,
-  or unreachable = off). On a transition to `on` it waits `launch_delay_seconds`, then
+- **Power-on launch:** each TV's `watch()` polls `http://TV:8001/api/v2/` about every second
+  (`PowerState`). A reported standby counts right away; an unreachable TV counts as off only after
+  `offline_grace_seconds` (60) without an answer, because on weak Wi-Fi a TV that's on misses polls
+  and one miss used to mute it and reopen the dashboard mid-show. Shorter gaps are logged as
+  "Wi-Fi blip". On a transition to `on` it waits `launch_delay_seconds`, then
   `run_app(dashboard_app_id)`. Without `dashboard_app_id` it falls back to the TV browser
   (`org.tizen.browser` NATIVE_LAUNCH with the URL).
 - **TV control** uses `samsungtvws` (in `/opt/tv-dashboard/venv`) as client name `PiDashboard`,
