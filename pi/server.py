@@ -48,177 +48,204 @@ def load_config():
 CFG = load_config()
 
 
-# --- TV control ---------------------------------------------------------
+# --- TVs ----------------------------------------------------------------
+# One TV object per Samsung TV in config "tvs" (or the single "tv_ip"). Each has
+# its own pairing token, power watcher, on-screen state and UPnP mute control.
 
-_tv_lock = threading.Lock()
+class TV:
+    def __init__(self, cfg, first=False):
+        self.name = cfg.get("name", cfg["ip"])
+        self.ip = cfg["ip"]
+        # The original single-TV install kept its token in tv-token.txt.
+        default_token = "tv-token.txt" if first else "tv-token-%s.txt" % self.ip
+        self.token_file = os.path.join(HERE, cfg.get("token_file", default_token))
+        self.auto_open = cfg.get("auto_open", True)
+        self.lock = threading.Lock()
+        # The TV app reports when it's on screen (POST /api/tvapp), so the
+        # watcher can tell whether a launch stuck. While waking up, the TV
+        # sometimes pushes the app aside to resume live TV.
+        self.app = {"visible": False, "at": 0.0, "intentional_at": 0.0}
+        self.changed = threading.Condition()
+        self.upnp_control = None
 
+    def log(self, msg, *args, level=logging.INFO):
+        log.log(level, "[%s] " + msg, self.name, *args)
 
-def tv_call(fn):
-    """Run fn(tv) on a fresh connection; the TV only allows one at a time."""
-    with _tv_lock:
-        tv = SamsungTVWS(host=CFG["tv_ip"], port=8002, name="PiDashboard",
-                         token_file=os.path.join(HERE, "tv-token.txt"),
-                         timeout=15)
-        try:
-            return fn(tv)
-        finally:
+    # -- remote control --
+    def call(self, fn):
+        """Run fn(tv) on a fresh connection; the TV only allows one at a time."""
+        with self.lock:
+            tv = SamsungTVWS(host=self.ip, port=8002, name="PiDashboard",
+                             token_file=self.token_file, timeout=15)
             try:
-                tv.close()
-            except Exception:
-                pass
-
-
-def tv_power():
-    """'on', 'standby', or 'off' (unreachable)."""
-    url = "http://%s:8001/api/v2/" % CFG["tv_ip"]
-    try:
-        with urllib.request.urlopen(url, timeout=2) as r:
-            device = json.load(r).get("device", {})
-        return device.get("PowerState", "on")
-    except Exception:
-        return "off"
-
-
-def open_dashboard():
-    """Open the installed TV app, or fall back to the TV's browser."""
-    app_id = CFG.get("dashboard_app_id")
-    if app_id:
-        tv_call(lambda tv: tv.run_app(app_id))
-    else:
-        tv_call(lambda tv: tv.open_browser(CFG["dashboard_url"]))
-
-
-# The TV app reports when it's on screen (POST /api/tvapp), so the watcher can
-# tell whether a launch stuck. While waking up, the TV sometimes pushes the app
-# aside to resume live TV.
-_tvapp = {"visible": False, "at": 0.0, "intentional_at": 0.0}
-_tvapp_changed = threading.Condition()
-
-
-def tvapp_report(visible=None, intentional=False):
-    with _tvapp_changed:
-        if visible is not None:
-            _tvapp["visible"] = visible
-            _tvapp["at"] = time.time()
-        if intentional:
-            _tvapp["intentional_at"] = time.time()
-        _tvapp_changed.notify_all()
-
-
-def _wait_for(predicate, timeout):
-    with _tvapp_changed:
-        return _tvapp_changed.wait_for(predicate, timeout)
-
-
-def _try_open():
-    for attempt in range(5):
-        try:
-            open_dashboard()
-            return True
-        except Exception as e:
-            log.warning("could not open dashboard (attempt %d): %s", attempt + 1, e)
-            time.sleep(2)
-    return False
-
-
-# --- TV mute over UPnP --------------------------------------------------------
-# The TV's DLNA renderer (port 9197) can read and set mute exactly, unlike the
-# remote's Mute key, which only toggles.
-
-_upnp = {"control": None}
-
-
-def _upnp_call(action, args=""):
-    if not _upnp["control"]:
-        base = "http://%s:9197" % CFG["tv_ip"]
-        with urllib.request.urlopen(base + "/dmr", timeout=3) as r:
-            desc = r.read().decode()
-        m = re.search(r"RenderingControl:1</serviceType>.*?<controlURL>([^<]+)</controlURL>", desc, re.S)
-        _upnp["control"] = base + m.group(1)
-    body = ('<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
-            's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
-            '<u:%s xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">'
-            '<InstanceID>0</InstanceID><Channel>Master</Channel>%s</u:%s></s:Body></s:Envelope>'
-            % (action, args, action))
-    req = urllib.request.Request(_upnp["control"], body.encode(), {
-        "Content-Type": 'text/xml; charset="utf-8"',
-        "SOAPACTION": '"urn:schemas-upnp-org:service:RenderingControl:1#%s"' % action})
-    with urllib.request.urlopen(req, timeout=3) as r:
-        return r.read().decode()
-
-
-def tv_muted():
-    return "<CurrentMute>1</CurrentMute>" in _upnp_call("GetMute")
-
-
-def set_tv_mute(on):
-    _upnp_call("SetMute", "<DesiredMute>%d</DesiredMute>" % (1 if on else 0))
-
-
-def hold_mute(woke, stop, limit=90):
-    """While the TV starts up it restores its channel, and switching to the
-    dashboard app unmutes it again. Keep it muted until start-up has settled
-    (`stop` is set) or the user leaves on purpose. Runs in the background."""
-    end = woke + limit
-    while time.time() < end and not stop.is_set() and _tvapp["intentional_at"] < woke:
-        try:
-            if not tv_muted():
-                set_tv_mute(True)
-                log.info("muted the TV during start-up (+%.1fs)", time.time() - woke)
-        except Exception:
-            _upnp["control"] = None  # renderer not up yet; retry
-        stop.wait(0.5)
-
-
-def ensure_dashboard(launches=4, settle=10):
-    """Open the dashboard and relaunch it if the TV pushes it aside within
-    `settle` seconds (leaving on purpose doesn't count). True if it stayed up."""
-    for launch in range(launches):
-        started = time.time()
-        if not _try_open():
-            return False
-        if not _wait_for(lambda: _tvapp["visible"] and _tvapp["at"] >= started, 8):
-            log.warning("dashboard didn't come up (launch %d); retrying", launch + 1)
-            continue
-        shown = time.time()
-        if not _wait_for(lambda: not _tvapp["visible"], settle):
-            log.info("dashboard is up (launch %d)", launch + 1)
-            return True
-        if _tvapp["intentional_at"] >= shown:
-            return True  # the user left on purpose
-        log.warning("TV pushed the dashboard aside (launch %d); relaunching", launch + 1)
-    return False
-
-
-def watcher():
-    last = tv_power()
-    log.info("watcher started; TV is %s", last)
-    while True:
-        time.sleep(1)  # notice power-on quickly; the TV resumes live TV with sound
-        now = tv_power()
-        if now != last:
-            log.info("TV power: %s -> %s", last, now)
-        if now == "on" and last != "on":
-            # The TV resumes live TV with sound on wake. Hold it muted until the
-            # dashboard is up; its live preview keeps it muted and unmutes when
-            # you leave the dashboard.
-            woke = time.time()
-            stop = threading.Event()
-            keeper = None
-            if CFG.get("mute_on_power_on", True):
-                keeper = threading.Thread(target=hold_mute, args=(woke, stop), daemon=True)
-                keeper.start()
-            # Launching while the TV is still restoring its channel gets ignored
-            # or pushed aside, so wait for start-up to settle first.
-            time.sleep(CFG.get("launch_delay_seconds", 10))
-            opened = ensure_dashboard(settle=15)
-            stop.set()  # the dashboard owns the mute from here
-            if keeper and not opened and _tvapp["intentional_at"] < woke:
-                try:  # don't leave the TV silent if the dashboard never opened
-                    set_tv_mute(False)
+                return fn(tv)
+            finally:
+                try:
+                    tv.close()
                 except Exception:
                     pass
-        last = now
+
+    def power(self):
+        """'on', 'standby', or 'off' (unreachable)."""
+        try:
+            with urllib.request.urlopen("http://%s:8001/api/v2/" % self.ip, timeout=2) as r:
+                device = json.load(r).get("device", {})
+            return device.get("PowerState", "on")
+        except Exception:
+            return "off"
+
+    def open_dashboard(self):
+        """Open the installed TV app, or fall back to the TV's browser."""
+        app_id = CFG.get("dashboard_app_id")
+        if not app_id:
+            return self.call(lambda tv: tv.open_browser(CFG["dashboard_url"]))
+        # 2020+ TVs silently ignore remote-API launches but honour the REST
+        # endpoint; the 2019 Q70R is the other way round (REST returns 404).
+        try:
+            req = urllib.request.Request("http://%s:8001/api/v2/applications/%s" % (self.ip, app_id),
+                                         data=b"", method="POST")
+            with urllib.request.urlopen(req, timeout=5) as r:
+                if r.status == 200 and r.read().strip() == b"true":
+                    return
+        except Exception:
+            pass
+        self.call(lambda tv: tv.run_app(app_id))
+
+    # -- app state reported by the TV app --
+    def report(self, visible=None, intentional=False):
+        with self.changed:
+            if visible is not None and visible != self.app["visible"]:
+                self.log("dashboard %s%s", "on screen" if visible else "hidden",
+                         " (user left)" if intentional else "")
+            if visible is not None:
+                self.app["visible"] = visible
+                self.app["at"] = time.time()
+            if intentional:
+                self.app["intentional_at"] = time.time()
+            self.changed.notify_all()
+
+    def wait_for(self, predicate, timeout):
+        with self.changed:
+            return self.changed.wait_for(predicate, timeout)
+
+    # -- mute over UPnP --
+    # The TV's DLNA renderer (port 9197) can read and set mute exactly, unlike
+    # the remote's Mute key, which only toggles.
+    def _upnp(self, action, args=""):
+        if not self.upnp_control:
+            base = "http://%s:9197" % self.ip
+            with urllib.request.urlopen(base + "/dmr", timeout=3) as r:
+                desc = r.read().decode()
+            m = re.search(r"RenderingControl:1</serviceType>.*?<controlURL>([^<]+)</controlURL>", desc, re.S)
+            self.upnp_control = base + m.group(1)
+        body = ('<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" '
+                's:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>'
+                '<u:%s xmlns:u="urn:schemas-upnp-org:service:RenderingControl:1">'
+                '<InstanceID>0</InstanceID><Channel>Master</Channel>%s</u:%s></s:Body></s:Envelope>'
+                % (action, args, action))
+        req = urllib.request.Request(self.upnp_control, body.encode(), {
+            "Content-Type": 'text/xml; charset="utf-8"',
+            "SOAPACTION": '"urn:schemas-upnp-org:service:RenderingControl:1#%s"' % action})
+        with urllib.request.urlopen(req, timeout=3) as r:
+            return r.read().decode()
+
+    def muted(self):
+        return "<CurrentMute>1</CurrentMute>" in self._upnp("GetMute")
+
+    def set_mute(self, on):
+        self._upnp("SetMute", "<DesiredMute>%d</DesiredMute>" % (1 if on else 0))
+
+    def hold_mute(self, woke, stop, limit=90):
+        """While the TV starts up it restores its channel, and switching to the
+        dashboard app unmutes it again. Keep it muted until start-up has settled
+        (`stop` is set) or the user leaves on purpose."""
+        end = woke + limit
+        while time.time() < end and not stop.is_set() and self.app["intentional_at"] < woke:
+            try:
+                if not self.muted():
+                    self.set_mute(True)
+                    self.log("muted during start-up (+%.1fs)", time.time() - woke)
+            except Exception:
+                self.upnp_control = None  # renderer not up yet; retry
+            stop.wait(0.5)
+
+    # -- power-on --
+    def _try_open(self):
+        for attempt in range(5):
+            try:
+                self.open_dashboard()
+                return True
+            except Exception as e:
+                self.log("could not open dashboard (attempt %d): %s", attempt + 1, e, level=logging.WARNING)
+                time.sleep(2)
+        return False
+
+    def ensure_dashboard(self, launches=4, settle=10):
+        """Open the dashboard and relaunch it if the TV pushes it aside within
+        `settle` seconds (leaving on purpose doesn't count). True if it stayed up."""
+        app = self.app
+        for launch in range(launches):
+            started = time.time()
+            if not self._try_open():
+                return False
+            if not self.wait_for(lambda: app["visible"] and app["at"] >= started, 8):
+                self.log("dashboard didn't come up (launch %d); retrying", launch + 1, level=logging.WARNING)
+                continue
+            shown = time.time()
+            if not self.wait_for(lambda: not app["visible"], settle):
+                self.log("dashboard is up (launch %d)", launch + 1)
+                return True
+            if app["intentional_at"] >= shown:
+                return True  # the user left on purpose
+            self.log("TV pushed the dashboard aside (launch %d); relaunching", launch + 1, level=logging.WARNING)
+        return False
+
+    def watch(self):
+        last = self.power()
+        self.log("watcher started; TV is %s", last)
+        while True:
+            time.sleep(1)  # notice power-on quickly; the TV resumes live TV with sound
+            now = self.power()
+            if now != last:
+                self.log("power: %s -> %s", last, now)
+            if now == "on" and last != "on" and self.auto_open:
+                # The TV resumes live TV with sound on wake. Hold it muted until
+                # the dashboard is up; its live preview keeps it muted and
+                # unmutes when you leave the dashboard.
+                woke = time.time()
+                stop = threading.Event()
+                keeper = None
+                if CFG.get("mute_on_power_on", True):
+                    keeper = threading.Thread(target=self.hold_mute, args=(woke, stop), daemon=True)
+                    keeper.start()
+                # Launching while the TV is still restoring its channel gets
+                # ignored or pushed aside, so wait for start-up to settle first.
+                time.sleep(CFG.get("launch_delay_seconds", 10))
+                opened = self.ensure_dashboard(settle=15)
+                stop.set()  # the dashboard owns the mute from here
+                if keeper and not opened and self.app["intentional_at"] < woke:
+                    try:  # don't leave the TV silent if the dashboard never opened
+                        self.set_mute(False)
+                    except Exception:
+                        pass
+            last = now
+
+
+def _load_tvs():
+    tvs = CFG.get("tvs") or [{"name": "TV", "ip": CFG["tv_ip"]}]
+    return [TV(t, first=(i == 0)) for i, t in enumerate(tvs)]
+
+
+TVS = _load_tvs()
+
+
+def tv_for(client_ip):
+    """The TV a request came from (dashboards run on the TVs themselves);
+    requests from anywhere else (a laptop browser) go to the first TV."""
+    for tv in TVS:
+        if tv.ip == client_ip:
+            return tv
+    return TVS[0]
 
 
 # --- Weather (Open-Meteo, no API key) -----------------------------------
@@ -483,22 +510,28 @@ class Handler(SimpleHTTPRequestHandler):
         try:
             if self.try_widget_route("POST", body):
                 return
+            # Dashboards run on the TVs, so the sender's address says which TV.
+            tv = tv_for(self.client_address[0])
             if self.path == "/api/tvapp":
-                tvapp_report(bool(body.get("visible")), bool(body.get("intentional")))
+                tv.report(bool(body.get("visible")), bool(body.get("intentional")))
                 return self.send_json({"ok": True})
             if self.path == "/api/launch":
                 app = next(a for a in CFG["apps"]
                            if a.get("id") and a["id"] == body.get("id"))
-                tvapp_report(intentional=True)  # leaving for an app on purpose
-                tv_call(lambda tv: tv.run_app(app["id"]))
-                log.info("launched %s", app["name"])
+                tv.report(intentional=True)  # leaving for an app on purpose
+                tv.call(lambda t: t.run_app(app["id"]))
+                tv.log("launched %s", app["name"])
                 return self.send_json({"ok": True})
             if self.path == "/api/log":
-                log.info("client: %s", json.dumps(body))
+                tv.log("client: %s", json.dumps(body))
                 return self.send_json({"ok": True})
             if self.path == "/api/open-dashboard":
-                open_dashboard()
-                return self.send_json({"ok": True})
+                # {"tv": "<name or ip>"} picks a TV; otherwise the sender's TV
+                # (or the first TV when called from elsewhere, e.g. a laptop).
+                want = body.get("tv")
+                target = next((t for t in TVS if want in (t.name, t.ip)), tv) if want else tv
+                target.open_dashboard()
+                return self.send_json({"ok": True, "tv": target.name})
         except (StopIteration, KeyError, IndexError):
             return self.send_json({"error": "not found"}, 404)
         except Exception as e:
@@ -508,7 +541,8 @@ class Handler(SimpleHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    threading.Thread(target=watcher, daemon=True).start()
+    for tv in TVS:
+        threading.Thread(target=tv.watch, daemon=True).start()
     port = CFG.get("port", 8080)
     log.info("serving on :%d", port)
     ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()

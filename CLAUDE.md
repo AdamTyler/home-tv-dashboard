@@ -70,6 +70,23 @@ small sideloaded Tizen app on the TV displays it.
 
 ## How it works
 
+- **Several TVs:** `server.py` has a `TV` class (one per entry in config `tvs`, falling back to the
+  single `tv_ip`): its own `SamsungTVWS` lock and token file (`tv-token.txt` for the first TV, else
+  `tv-token-<ip>.txt`), UPnP mute control, app state and `watch()` thread. POST handlers pick the TV
+  with `tv_for(self.client_address[0])` (dashboards run on the TVs; anything else, e.g. a laptop,
+  maps to the first TV). `auto_open: false` disables a TV's power-on launch. One signed package works
+  on every TV whose DUID is in the distributor certificate; `install-tv-app.sh` loops over `TV_IPS`.
+  The 2020 TU7000s (Tizen 6.0) also have the UPnP renderer on 9197.
+- **App tiles on different TV models:** the remote API's `ed.apps.launch` with Smart Hub IDs
+  (e.g. Netflix `3201907018807`) works on the 2019 Q70R but is silently ignored by the 2020 TU7000s,
+  whose apps have other IDs (`org.tizen.netflix-app`, `PvWgqxV3Xa.YouTubeTV`); they also don't answer
+  `ed.installedApp.get`. So the TV app opens tiles itself: it finds the app by name (or a tile's
+  `match` names) in `tizen.application.getAppsInfo()` (needs the `application.info` privilege),
+  skipping ids matching dummy/service/companion/worker/test, and launches it; if not found it asks
+  the Pi (`/api/launch`). `getAppsInfo()` takes ~10 s on a TU7000 (393 apps), so it runs once ~5 s
+  after start and each tile's id is cached in localStorage (`tileAppIds`). The TV app announces
+  this with `{caps: ["open"]}`; older installs without it keep using the Pi.
+
 - **Power-on launch:** `watcher()` polls `http://TV:8001/api/v2/` every 3 s (`PowerState`,
   or unreachable = off). On a transition to `on` it waits `launch_delay_seconds`, then
   `run_app(dashboard_app_id)`. Without `dashboard_app_id` it falls back to the TV browser

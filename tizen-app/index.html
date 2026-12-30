@@ -133,8 +133,92 @@
     try { tizen.application.getCurrentApplication().exit(); } catch (e) {}
   }
 
-  // Messages from the dashboard page: Back key, tile previews, and launches
-  // of built-in TV apps that only an app on the TV itself may open.
+  // App tiles: open the app on this TV by finding it by name among the TV's
+  // installed apps (IDs differ between TV models: Netflix is 3201907018807 to
+  // the remote API but org.tizen.netflix-app on a 2020 TV). If it isn't found,
+  // fall back to asking the Pi to launch it over the remote API.
+  var SKIP = /dummy|service|companion|worker|test/i;
+  function norm(s) { return String(s || "").toLowerCase().replace(/[^a-z0-9]/g, ""); }
+  function findApp(list, app) {
+    var names = [app.name].concat(app.match || []), best = null;
+    for (var i = 0; i < list.length; i++) {
+      var info = list[i];
+      if (SKIP.test(info.id)) continue;
+      for (var n = 0; n < names.length; n++) {
+        if (info.name === names[n]) return info.id;            // exact name wins
+        if (!best && norm(info.name) === norm(names[n])) best = info.id;
+      }
+    }
+    return best;
+  }
+  function launchViaPi(app) {
+    if (!app.id) return send({ launchError: app.name + " isn't installed on this TV" });
+    var x = new XMLHttpRequest();
+    x.open("POST", DASHBOARD + "api/launch");
+    x.setRequestHeader("Content-Type", "application/json");
+    x.send(JSON.stringify({ id: app.id }));
+  }
+  // Reading the installed-app list takes ~10 s on a 2020 TV (hundreds of
+  // entries), so read it once in the background and remember each tile's ID.
+  var appList = null, appListWaiting = [], appListLoading = false;
+  function withAppList(cb) {
+    if (appList) return cb(appList);
+    appListWaiting.push(cb);
+    if (appListLoading) return;
+    appListLoading = true;
+    function done(list) {
+      appList = list;
+      appListLoading = false;
+      var waiting = appListWaiting;
+      appListWaiting = [];
+      waiting.forEach(function (fn) { fn(list); });
+    }
+    try {
+      tizen.application.getAppsInfo(done, function () { done([]); });
+    } catch (e) {
+      done([]);
+    }
+  }
+  function cachedIds() {
+    try { return JSON.parse(localStorage.getItem("tileAppIds") || "{}"); } catch (e) { return {}; }
+  }
+  function rememberId(name, id) {
+    try {
+      var ids = cachedIds();
+      if (id) ids[name] = id; else delete ids[name];
+      localStorage.setItem("tileAppIds", JSON.stringify(ids));
+    } catch (e) {}
+  }
+
+  function openApp(app) {
+    function launch(id, retry) {
+      try {
+        tizen.application.launch(id, null, function () {
+          rememberId(app.name, null);
+          retry ? retry() : launchViaPi(app);
+        });
+      } catch (e) {
+        rememberId(app.name, null);
+        retry ? retry() : launchViaPi(app);
+      }
+    }
+    function lookUp() {
+      withAppList(function (list) {
+        var id = findApp(list, app);
+        if (!id) return launchViaPi(app);
+        rememberId(app.name, id);
+        launch(id);
+      });
+    }
+    var cached = cachedIds()[app.name];
+    if (cached) launch(cached, lookUp);  // instant; look it up again only if it fails
+    else lookUp();
+  }
+  // Warm the list shortly after start-up, so even the first press is quick.
+  setTimeout(function () { withAppList(function () {}); }, 5000);
+
+  // Messages from the dashboard page: Back key, tile previews, app tiles, and
+  // launches of built-in TV apps that only an app on the TV itself may open.
   window.addEventListener("message", function (e) {
     var d = e.data;
     if (d === "exit") return exitApp();
@@ -143,6 +227,12 @@
     if (d.leaving) {  // the page is about to open an app through the Pi
       leaving = true;
       return hidePreview();
+    }
+    if (d.open) {  // an app tile
+      leaving = true;
+      report(false, true);
+      hidePreview();
+      return openApp(d.open);
     }
     if (d.launch) {
       leaving = true;
@@ -189,7 +279,11 @@
     xhr.open("GET", DASHBOARD + "api/apps");
     xhr.timeout = 5000;
     xhr.onload = function () {
-      frame.onload = function () { frame.focus(); try { frame.contentWindow.focus(); } catch (e) {} };
+      frame.onload = function () {
+        frame.focus();
+        try { frame.contentWindow.focus(); } catch (e) {}
+        send({ caps: ["open"] });  // this app can open app tiles itself
+      };
       // Timestamp so the TV never shows a stale cached copy after a deploy.
       frame.src = DASHBOARD + "?tvapp=1&t=" + Date.now();
       frame.style.display = "block";

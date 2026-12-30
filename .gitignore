@@ -17,6 +17,7 @@ pi/photos/
 # TV pairing token created on the Pi
 pi/tv-token.txt
 tv-token.txt
+tv-token-*.txt
 # Signed TV app packages (signed with a personal Samsung certificate)
 *.wgt
 # Samsung / Tizen certificates, keys and signing output

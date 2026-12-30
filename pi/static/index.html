@@ -320,6 +320,12 @@
   // window lined up with the tile.
   setInterval(placePreview, 1000);
 
+  // The TV app announces what it can do once the page has loaded.
+  var wrapperCanOpen = false;
+  window.addEventListener("message", function (e) {
+    if (e.data && e.data.caps && e.data.caps.indexOf("open") >= 0) wrapperCanOpen = true;
+  });
+
   function launch(btn, app) {
     if (app.local) {
       if (window.parent === window) return toast(app.name + " only opens from the TV app");
@@ -327,8 +333,14 @@
       window.parent.postMessage({ launch: app.local }, "*");
       return;
     }
-    btn.className = "app busy";
     toast("Opening " + app.name + "…");
+    // Newer TV apps open tiles themselves, finding the app by name on that TV
+    // (app IDs differ between TV models); older ones leave it to the Pi.
+    if (wrapperCanOpen) {
+      window.parent.postMessage({ open: app }, "*");
+      return;
+    }
+    btn.className = "app busy";
     // Let the TV app restore the sound before the Pi switches apps.
     if (inTvApp) window.parent.postMessage({ leaving: true }, "*");
     fetch("/api/launch", {

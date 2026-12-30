@@ -80,6 +80,27 @@ so no Plex credentials are stored here.
 Certificates live in `~/SamsungCertificate/` and are never part of this repo. Signed
 `.wgt` packages are built in a temp folder and git-ignored.
 
+## Several TVs
+
+One Pi can run the dashboard on several Samsung TVs. List them in the Pi's `config.local.json`:
+
+```json
+"tvs": [{"name": "Living room", "ip": "192.168.1.50"},
+        {"name": "Bedroom", "ip": "192.168.1.51", "auto_open": true}]
+```
+
+Each TV gets its own power-on watcher, pairing token (`tv-token-<ip>.txt`, git-ignored) and
+muting, and tiles open apps on the TV whose dashboard you used (the Pi tells TVs apart by the
+request's address, so give each TV a reserved IP). For each new TV:
+
+1. Turn on Developer Mode (Apps → `1 2 3 4 5`, host = your computer's IP, then restart the TV).
+2. Add its DUID (`sdb connect <ip>` then `sdb -s <ip>:26101 shell 0 getduid`) to your certificate:
+   in Certificate Manager pick **Select an existing certificate profile**, keep the author certificate
+   (answer **No** to replacing it), and create a new distributor certificate listing every TV's DUID.
+3. Add its IP to `TV_IPS` in `local.env` and run `scripts/install-tv-app.sh` (installs on every TV
+   it can reach; TVs that are off are skipped).
+4. Pair it once: the first connection shows an **Allow** prompt on that TV.
+
 ## Google Photos slideshow (optional)
 
 The `photos` widget shows random photos from a folder on the Pi. Since March 2025 Google only
